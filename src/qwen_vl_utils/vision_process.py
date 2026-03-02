@@ -5,7 +5,9 @@ import math
 import warnings
 from io import BytesIO
 
+import numpy as np
 import requests
+import soundfile as sf
 import torch
 from PIL import Image
 from torchvision import io, transforms
@@ -68,6 +70,65 @@ def smart_resize(
         h_bar = ceil_by_factor(height * beta, factor)
         w_bar = ceil_by_factor(width * beta, factor)
     return h_bar, w_bar
+
+
+def fetch_audio(
+    ele: "dict | tuple[np.ndarray, int] | np.ndarray",
+    sampling_rate: int = 16_000,
+) -> tuple[np.ndarray, int]:
+    """Load audio and return ``(mono_float32_array, sample_rate)``.
+
+    Accepted inputs
+    ---------------
+    dict
+        Content element with an ``"audio"`` key whose value may be:
+
+        - ``np.ndarray``              – raw waveform; sample rate read from
+                                        ``ele["sampling_rate"]``, ``ele["sr"]``,
+                                        or the *sampling_rate* argument
+        - ``bytes``                   – raw audio file bytes
+        - ``"http(s)://…"``           – remote URL; downloaded with requests
+        - ``"file://…"``              – local path with ``file://`` prefix
+        - ``"data:audio/…;base64,…"`` – inline base64 data URI
+        - any other ``str``           – treated as a local file path
+
+    tuple ``(np.ndarray, int)``
+        Pre-loaded ``(waveform, sample_rate)`` pair (e.g. from a previous
+        ``fetch_audio`` call or ``process_audio_info``).
+
+    np.ndarray
+        Raw waveform; sample rate taken from the *sampling_rate* argument.
+    """
+    if isinstance(ele, tuple):
+        array, sr = ele
+    elif isinstance(ele, np.ndarray):
+        array, sr = ele, sampling_rate
+    else:
+        audio = ele["audio"]
+        if isinstance(audio, np.ndarray):
+            array = audio
+            sr = ele.get("sampling_rate", ele.get("sr", sampling_rate))
+        elif isinstance(audio, bytes):
+            array, sr = sf.read(BytesIO(audio), dtype="float32")
+        elif audio.startswith("http://") or audio.startswith("https://"):
+            response = requests.get(audio)
+            response.raise_for_status()
+            array, sr = sf.read(BytesIO(response.content), dtype="float32")
+        elif audio.startswith("file://"):
+            array, sr = sf.read(audio[7:], dtype="float32")
+        elif audio.startswith("data:audio"):
+            data = audio.split(";", 1)[1]
+            if data.startswith("base64,"):
+                data = base64.b64decode(data[7:])
+            array, sr = sf.read(BytesIO(data), dtype="float32")
+        else:
+            array, sr = sf.read(audio, dtype="float32")
+
+    array = np.asarray(array, dtype=np.float32)
+    if array.ndim > 1:
+        array = array.mean(axis=1)  # stereo → mono
+
+    return array, sr
 
 
 def fetch_image(ele: dict[str, str | Image.Image], size_factor: int = IMAGE_FACTOR) -> Image.Image:
@@ -199,6 +260,38 @@ def fetch_video(ele: dict, size_factor: int = FRAME_FACTOR) -> torch.Tensor | li
         if len(images) < nframes:
             images.extend([images[-1]] * (nframes - len(images)))
         return images
+
+
+def extract_audio_info(conversations: list[dict] | list[list[dict]]) -> list[dict]:
+    """Walk conversation messages and collect every audio content dict."""
+    audio_infos = []
+    if isinstance(conversations[0], dict):
+        conversations = [conversations]
+    for conversation in conversations:
+        for message in conversation:
+            if isinstance(message["content"], list):
+                for ele in message["content"]:
+                    if "audio" in ele or ele.get("type") == "audio":
+                        audio_infos.append(ele)
+    return audio_infos
+
+
+def process_audio_info(
+    conversations: list[dict] | list[list[dict]],
+) -> list[tuple[np.ndarray, int]] | None:
+    """Extract and load all audio clips referenced in *conversations*.
+
+    Mirrors ``process_vision_info``: walks the conversation structure,
+    calls ``fetch_audio`` on each audio content dict, and returns the
+    results as a list of ``(waveform_array, sample_rate)`` tuples ready
+    to be passed directly to ``Qwen2VLProcessor`` as the ``audios`` arg.
+
+    Returns ``None`` when there are no audio entries in the conversation.
+    """
+    audio_infos = extract_audio_info(conversations)
+    if not audio_infos:
+        return None
+    return [fetch_audio(info) for info in audio_infos]
 
 
 def extract_vision_info(conversations: list[dict] | list[list[dict]]) -> list[dict]:
